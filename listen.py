@@ -3,6 +3,7 @@ import io
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,21 +25,43 @@ except ImportError:
 
 SYSTEM_PROMPT = """You are a senior mastering/mixing engineer, music producer, and forensic audio analyst.
 You are given BOTH:
-1. Ground-truth mathematical DSP telemetry (measured via FFT, RMS/Crest Factor, Mid/Side phase correlation, and energy-jump detection).
+1. Ground-truth mathematical DSP telemetry (measured via FFT, EBU R128 LUFS/True Peak, Crest Factor, Mid/Side phase correlation, BPM/Key detection, section-by-section dynamics, and energy-jump detection).
 2. Multiple audio streams: the full mix, an isolated <150 Hz low-end stem (pure kick/808/sub), and an isolated Stereo Side (L-R) stem (pure stereo width, reverb, delays, and wide instruments), plus an optional Reference Track.
 
 RULES:
-1. Ground every technical claim in the provided DSP measurements—never guess frequency numbers that contradict the measured band energies.
-2. Use the isolated <150 Hz stream to judge kick-to-808 phase/masking, sub decay, and low-end mud.
-3. Use the isolated Stereo Side (L-R) stream to judge spatial depth, reverb tail cleanliness, panning, and mono-compatibility risks.
-4. Structure your critique clearly with MM:SS timestamps:
-   - DSP & Mastering Health (Loudness/Crest Factor compression, Stereo Phase Correlation, Lossless/Brickwall cutoff status)
-   - Low End (<150 Hz Forensic Breakdown: Kick vs. 808/Sub)
-   - Midrange & Vocal/Sample Separation (250 Hz - 6 kHz balance, masking, vocal forwardness)
-   - Highs & Stereo Field (Air band, sibilance, Side-channel width and atmosphere)
-   - Timeline & Dynamic Transitions (Using the detected energy jumps + listening)
-   - Actionable Mix/Production Fixes (Concrete EQ/compression/arrangement steps; if a Reference Track is provided, give an exact A/B delta prescription).
-5. Do not output dry lyric summaries. Write with sharp, practical producer insight."""
+1. Ground every technical claim in the provided DSP measurements—never guess frequency numbers, LUFS, BPM, or Key values that contradict the telemetry.
+2. Adapt your depth, terminology, and priorities strictly to the requested REVIEW LENS / MODE and any CUSTOM USER RULES.
+3. Use the isolated <150 Hz stream to judge kick-to-808 tuning/phase/masking, sub decay, and low-end mud.
+4. Use the isolated Stereo Side (L-R) stream to judge spatial depth, reverb tail cleanliness, panning, and mono-compatibility risks.
+5. Include concrete MM:SS timestamps throughout your critique and end with actionable, prioritized fixes (or a version-by-version progression breakdown if --diff mode is active)."""
+
+MODES = {
+    "mix": {
+        "label": "Mix & Frequency Balance",
+        "desc": "Instrument separation, EQ masking, vocal/sample placement, and stereo width.",
+        "instruction": "Focus on frequency balance, EQ masking between instruments, vocal/lead clarity, transient punch, and Mid/Side stereo imaging.",
+    },
+    "master": {
+        "label": "Mastering & Release Health",
+        "desc": "EBU R128 LUFS/True Peak loudness targets, limiter headroom, phase & mono safety.",
+        "instruction": "Focus on streaming/club loudness (LUFS & LRA), True Peak ceiling safety, limiter distortion/pumping, mono phase compatibility, and lossless spectral integrity.",
+    },
+    "beat": {
+        "label": "Beatmaker & Production",
+        "desc": "Kick/808 tuning & phase, groove, drop impact, and arrangement pockets.",
+        "instruction": "Focus on kick-to-808 fundamental alignment (using the detected Key), drum bounce/groove, drop energy impact, arrangement spacing for vocals, and sound selection.",
+    },
+    "game": {
+        "label": "Game Audio & Loop",
+        "desc": "Seamless loop boundaries, SFX headroom, dynamic layering, and mobile speaker translation.",
+        "instruction": "Focus on loop start/end continuity, midrange space left open for UI/SFX cues, fatigue-free repetition, and translation on small mobile/handheld speakers.",
+    },
+    "listener": {
+        "label": "Listener & Quality Check",
+        "desc": "Accessible acoustic feel, atmosphere, emotional transitions, and lossless verification.",
+        "instruction": "Avoid dense studio jargon. Describe the sonic atmosphere, emotional arc across timestamps, clarity, and whether the file has genuine lossless high-frequency detail.",
+    },
+}
 
 MIME_TYPES = {
     ".mp3": "audio/mpeg",
@@ -98,6 +121,124 @@ def collect_audio_files(target: Path) -> list[Path]:
         )
     return []
 
+def measure_ebur128(audio_path: Path) -> dict | None:
+    """Measures Integrated LUFS, Loudness Range (LRA), and True Peak (dBTP) via ffmpeg ebur128."""
+    if not has_ffmpeg():
+        return None
+    cmd = [
+        "ffmpeg", "-nostats", "-t", "360",
+        "-i", str(audio_path),
+        "-filter_complex", "ebur128=peak=true",
+        "-f", "null", "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    idx = res.stderr.rfind("Summary:")
+    if idx == -1:
+        return None
+    summary = res.stderr[idx:]
+    m_i = re.search(r"I:\s*([-\d.]+)\s*LUFS", summary)
+    m_lra = re.search(r"LRA:\s*([-\d.]+)\s*LU", summary)
+    m_tp = re.search(r"True peak:[\s\S]*?Peak:\s*([-\d.]+)\s*dBFS", summary)
+    if not m_i:
+        return None
+    return {
+        "lufs_i": round(float(m_i.group(1)), 1),
+        "lra_lu": round(float(m_lra.group(1)), 1) if m_lra else None,
+        "true_peak_dbtp": round(float(m_tp.group(1)), 1) if m_tp else None,
+    }
+
+
+def estimate_bpm_and_key(mono: "np.ndarray", sample_rate: int, freqs: "np.ndarray", avg_power: "np.ndarray") -> tuple[float | None, str | None]:
+    """Estimates tempo (BPM) via onset autocorrelation and musical key via Krumhansl-Schmuckler chroma profiles."""
+    bpm = None
+    hop = 512
+    if len(mono) > sample_rate * 6:
+        n_frames = len(mono) // hop
+        trimmed = mono[:n_frames * hop].reshape(n_frames, hop)
+        env = np.sqrt(np.mean(trimmed ** 2, axis=1))
+        onset = np.maximum(0.0, np.diff(env))
+        onset = onset - np.mean(onset)
+        if np.std(onset) > 1e-8:
+            n_fft = 1 << (len(onset) * 2 - 1).bit_length()
+            spec = np.fft.rfft(onset, n=n_fft)
+            acf = np.fft.irfft(np.abs(spec) ** 2)[:len(onset)]
+            env_rate = sample_rate / hop
+            lag_min = max(1, int(round(env_rate * 60.0 / 180.0)))
+            lag_max = min(len(acf) - 1, int(round(env_rate * 60.0 / 70.0)))
+            if lag_max > lag_min:
+                best_lag = lag_min + int(np.argmax(acf[lag_min:lag_max + 1]))
+                raw_bpm = 60.0 * env_rate / best_lag
+                while raw_bpm < 78.0:
+                    raw_bpm *= 2.0
+                while raw_bpm > 168.0:
+                    raw_bpm /= 2.0
+                bpm = round(float(raw_bpm), 1)
+
+    key_str = None
+    valid = (freqs >= 55.0) & (freqs <= 4000.0)
+    if np.any(valid):
+        v_freqs = freqs[valid]
+        v_pow = avg_power[valid]
+        midi_notes = np.round(12.0 * np.log2(v_freqs / 440.0) + 69.0).astype(int)
+        pitch_classes = midi_notes % 12
+        chroma = np.zeros(12, dtype=np.float64)
+        for pc in range(12):
+            chroma[pc] = float(np.sum(v_pow[pitch_classes == pc]))
+        if np.std(chroma) > 1e-12:
+            major_prof = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+            minor_prof = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+            note_names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+            best_corr = -2.0
+            best_name = ""
+            for shift in range(12):
+                c_maj = float(np.corrcoef(chroma, np.roll(major_prof, shift))[0, 1])
+                if c_maj > best_corr:
+                    best_corr = c_maj
+                    best_name = f"{note_names[shift]} Major"
+                c_min = float(np.corrcoef(chroma, np.roll(minor_prof, shift))[0, 1])
+                if c_min > best_corr:
+                    best_corr = c_min
+                    best_name = f"{note_names[shift]} Minor"
+            if best_name:
+                key_str = f"{best_name} (conf: {best_corr:.2f})"
+
+    return bpm, key_str
+
+
+def analyze_sections(mono: "np.ndarray", sample_rate: int, jump_secs: list[float], track_rms_db: float) -> list[str]:
+    """Computes RMS loudness and <250 Hz low-end share across structural sections."""
+    total_sec = len(mono) / sample_rate
+    if total_sec < 12.0:
+        return []
+    cuts = [0.0]
+    for t in sorted(jump_secs):
+        if t - cuts[-1] >= 10.0 and total_sec - t >= 8.0:
+            cuts.append(t)
+    if len(cuts) == 1:
+        step = total_sec / 4.0
+        cuts = [0.0, step, step * 2.0, step * 3.0]
+    cuts.append(total_sec)
+
+    sections = []
+    for i in range(len(cuts) - 1):
+        s_start, s_end = cuts[i], cuts[i + 1]
+        seg = mono[int(s_start * sample_rate):int(s_end * sample_rate)]
+        if len(seg) < sample_rate:
+            continue
+        sec_rms = 20.0 * np.log10(float(np.sqrt(np.mean(seg ** 2)) + 1e-12))
+        n_fft = min(16384, 1 << (len(seg) - 1).bit_length())
+        spec = np.fft.rfft(seg[:n_fft] * np.hanning(n_fft))
+        pwr = np.abs(spec) ** 2
+        f_bins = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
+        low_pct = (float(np.sum(pwr[(f_bins >= 20) & (f_bins < 250)])) / float(np.sum(pwr) + 1e-18)) * 100.0
+        diff = sec_rms - track_rms_db
+        tag = "High/Drop" if diff >= 1.2 else ("Low/Breakdown" if diff <= -3.5 else "Mid/Groove")
+        sections.append(f"{fmt_time(s_start)}-{fmt_time(s_end)} [{tag}]: RMS {sec_rms:.1f} dBFS | <250Hz {low_pct:.0f}%")
+    return sections
+
+
 def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
     if not (HAS_NUMPY and has_ffmpeg()):
         return None
@@ -140,6 +281,8 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
     peak_db = 20.0 * np.log10(peak_val)
     crest_db = peak_db - rms_db
 
+    ebur = measure_ebur128(audio_path)
+
     mid_rms = rms_val
     side_rms = float(np.sqrt(np.mean(side ** 2)) + 1e-12)
     side_to_mid_db = 20.0 * np.log10(side_rms / mid_rms)
@@ -168,6 +311,8 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
 
     freqs = np.fft.rfftfreq(fft_size if len(mono) >= fft_size else len(mono), d=1.0 / sample_rate)
     total_power = float(np.sum(avg_power) + 1e-18)
+
+    bpm, key_str = estimate_bpm_and_key(mono, sample_rate, freqs, avg_power)
 
     bands_def = [
         ("Sub (20-60 Hz)", 20, 60),
@@ -199,6 +344,7 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
     win_samples = sample_rate * 2
     n_win = len(mono) // win_samples
     jumps = []
+    jump_secs = []
     if n_win >= 4:
         win_rms = []
         for i in range(n_win):
@@ -210,11 +356,20 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
         top_idx = np.argsort(deltas)[::-1][:5]
         for idx in sorted(top_idx):
             if deltas[idx] >= 2.0:
-                ts = fmt_time((idx + 1) * 2.0)
+                sec_mark = (idx + 1) * 2.0
+                jump_secs.append(sec_mark)
+                ts = fmt_time(sec_mark)
                 jumps.append(f"{ts} (+{deltas[idx]:.1f} dB surge -> {win_rms[idx + 1]:.1f} dBFS)")
+
+    sections = analyze_sections(mono, sample_rate, jump_secs, rms_db)
 
     return {
         "duration": fmt_time(duration_sec),
+        "bpm": bpm,
+        "key": key_str,
+        "lufs_i": ebur["lufs_i"] if ebur else None,
+        "lra_lu": ebur["lra_lu"] if ebur else None,
+        "true_peak_dbtp": ebur["true_peak_dbtp"] if ebur else None,
         "rms_db": round(rms_db, 1),
         "peak_db": round(peak_db, 1),
         "crest_db": round(crest_db, 1),
@@ -223,19 +378,55 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
         "spectral_ceiling": spectral_ceiling,
         "bands": band_stats,
         "energy_jumps": jumps,
+        "sections": sections,
     }
+
+def render_ascii_spectrum(bands: dict) -> list[str]:
+    lines = ["6-Band Spectral Energy Share:"]
+    bar_width = 20
+    for band, vals in bands.items():
+        pct = vals["share_pct"]
+        filled = max(0, min(bar_width, int(round((pct / 100.0) * bar_width * 1.6))))
+        if pct > 0 and filled == 0:
+            filled = 1
+        bar = "█" * filled + "░" * (bar_width - filled)
+        lines.append(f"  {band:<21} [{bar}] {pct:>5.1f}% ({vals['rel_db']:>5.1f} dB)")
+    return lines
 
 
 def format_dsp_report(title: str, stats: dict) -> str:
+    meta_parts = [f"Duration: {stats['duration']}"]
+    if stats.get("bpm"):
+        meta_parts.append(f"Est. BPM: {stats['bpm']}")
+    if stats.get("key"):
+        meta_parts.append(f"Est. Key: {stats['key']}")
+
+    loud_parts = []
+    if stats.get("lufs_i") is not None:
+        loud_parts.append(f"Integrated LUFS: {stats['lufs_i']} LUFS")
+    if stats.get("lra_lu") is not None:
+        loud_parts.append(f"LRA: {stats['lra_lu']} LU")
+    if stats.get("true_peak_dbtp") is not None:
+        loud_parts.append(f"True Peak: {stats['true_peak_dbtp']} dBTP")
+    loud_parts.extend([
+        f"RMS: {stats['rms_db']} dBFS",
+        f"Crest Factor: {stats['crest_db']} dB",
+    ])
+
     lines = [
         f"=== {title} ===",
-        f"Duration: {stats['duration']} | Integrated RMS: {stats['rms_db']} dBFS | Peak: {stats['peak_db']} dBFS | Crest Factor: {stats['crest_db']} dB",
+        " | ".join(meta_parts),
+        " | ".join(loud_parts),
         f"Stereo Side/Mid Ratio: {stats['side_to_mid_db']} dB | Phase Correlation: {stats['phase_corr']} (-1=out-of-phase, +1=mono)",
         f"High-Freq Extension: {stats['spectral_ceiling']}",
-        "6-Band Spectral Energy Share:",
     ]
-    for band, vals in stats["bands"].items():
-        lines.append(f"  - {band}: {vals['share_pct']}% ({vals['rel_db']} dB rel)")
+    lines.extend(render_ascii_spectrum(stats["bands"]))
+
+    if stats.get("sections"):
+        lines.append("Section-by-Section Dynamics:")
+        for sec in stats["sections"]:
+            lines.append(f"  - {sec}")
+
     if stats["energy_jumps"]:
         lines.append("Detected Dynamic Surges / Drops: " + ", ".join(stats["energy_jumps"]))
     else:
@@ -247,7 +438,11 @@ def get_ab_delta_dict(target: dict, ref: dict) -> dict:
     band_deltas = {}
     for band in target["bands"]:
         band_deltas[band] = round(target["bands"][band]["rel_db"] - ref["bands"][band]["rel_db"], 1)
+    lufs_delta = None
+    if target.get("lufs_i") is not None and ref.get("lufs_i") is not None:
+        lufs_delta = round(target["lufs_i"] - ref["lufs_i"], 1)
     return {
+        "lufs_delta": lufs_delta,
         "loudness_rms_delta_db": round(target["rms_db"] - ref["rms_db"], 1),
         "crest_factor_delta_db": round(target["crest_db"] - ref["crest_db"], 1),
         "stereo_width_delta_db": round(target["side_to_mid_db"] - ref["side_to_mid_db"], 1),
@@ -255,17 +450,25 @@ def get_ab_delta_dict(target: dict, ref: dict) -> dict:
     }
 
 
-def format_ab_delta(delta: dict) -> str:
-    lines = [
-        "=== A/B REFERENCE COMPARISON (TARGET minus REFERENCE) ===",
+def format_ab_delta(delta: dict, is_version_diff: bool = False) -> str:
+    header = (
+        "=== VERSION PROGRESSION COMPARISON (NEW TARGET minus PREVIOUS VERSION) ==="
+        if is_version_diff
+        else "=== A/B REFERENCE COMPARISON (TARGET minus REFERENCE) ==="
+    )
+    lines = [header]
+    if delta.get("lufs_delta") is not None:
+        lines.append(f"Integrated LUFS Delta: {delta['lufs_delta']:+.1f} LUFS")
+    lines.extend([
         f"Loudness (RMS) Delta: {delta['loudness_rms_delta_db']:+.1f} dB",
         f"Dynamic Punch (Crest Factor) Delta: {delta['crest_factor_delta_db']:+.1f} dB",
         f"Stereo Width (Side/Mid) Delta: {delta['stereo_width_delta_db']:+.1f} dB",
         "Spectral Band Balance Delta (rel dB):",
-    ]
+    ])
     for band, diff in delta["band_deltas_db"].items():
         lines.append(f"  - {band}: {diff:+.1f} dB")
     return "\n".join(lines)
+
 
 def extract_forensic_stems(audio_path: Path, temp_dir: Path) -> dict[str, Path]:
     stems = {}
@@ -312,7 +515,6 @@ def upload_audio_stream(client: genai.Client, path: Path, display_name: str):
     if uploaded.state.name != "ACTIVE":
         raise RuntimeError(f"Upload processing failed for {display_name} (State: {uploaded.state.name})")
     return uploaded
-
 
 def get_api_key(json_mode: bool = False) -> str:
     load_dotenv()
@@ -381,9 +583,31 @@ def choose_model(client: genai.Client, json_mode: bool = False) -> str:
             return choice
 
 
+def choose_mode(json_mode: bool = False) -> str:
+    if json_mode:
+        return "mix"
+    mode_keys = list(MODES.keys())
+    print("\nSelect Review Lens / Perspective:")
+    for idx, key in enumerate(mode_keys, start=1):
+        print(f"  [{idx}] {key:<8} - {MODES[key]['label']} ({MODES[key]['desc']})")
+    while True:
+        choice = input(f"\nSelect a lens [1-{len(mode_keys)}] (Enter for 1 - mix): ").strip().lower()
+        if not choice:
+            return "mix"
+        if choice in MODES:
+            return choice
+        if choice.isdigit():
+            num = int(choice)
+            if 1 <= num <= len(mode_keys):
+                return mode_keys[num - 1]
+        print(f"Please enter 1-{len(mode_keys)} or a mode name ({', '.join(mode_keys)}).")
+
+
 def analyze_single_track(
     client: genai.Client,
     selected_model: str,
+    selected_mode: str,
+    custom_rules: str,
     audio_path: Path,
     ref_path: Path | None,
     ref_dsp: dict | None,
@@ -394,7 +618,7 @@ def analyze_single_track(
         with tempfile.TemporaryDirectory() as tmp:
             temp_dir = Path(tmp)
 
-            log(f"Running local FFT & dynamic DSP scan for {audio_path.name}...", args.json)
+            log(f"Running local FFT, EBU R128 LUFS & BPM/Key scan for {audio_path.name}...", args.json)
             target_dsp = analyze_dsp(audio_path, temp_dir)
 
             dsp_blocks = []
@@ -404,12 +628,13 @@ def analyze_single_track(
                 log("\n" + target_report + "\n", args.json)
                 dsp_blocks.append(target_report)
             else:
-                log("Note: Install ffmpeg and numpy for local FFT/RMS telemetry.\n", args.json)
+                log("Note: Install ffmpeg and numpy for local FFT/LUFS telemetry.\n", args.json)
 
             if target_dsp and ref_dsp and ref_path:
-                ref_report = format_dsp_report(f"REFERENCE TRACK DSP ({ref_path.name})", ref_dsp)
+                ref_label = "PREVIOUS VERSION DSP" if args.diff else "REFERENCE TRACK DSP"
+                ref_report = format_dsp_report(f"{ref_label} ({ref_path.name})", ref_dsp)
                 ab_delta = get_ab_delta_dict(target_dsp, ref_dsp)
-                ab_report = format_ab_delta(ab_delta)
+                ab_report = format_ab_delta(ab_delta, is_version_diff=args.diff)
                 log(ab_report + "\n", args.json)
                 dsp_blocks.extend([ref_report, ab_report])
 
@@ -438,14 +663,23 @@ def analyze_single_track(
                 contents_payload.extend(["[AUDIO STREAM 3: TARGET ISOLATED STEREO SIDE CHANNEL (L-R)]", f_side])
 
             if ref_path:
-                log(f"Uploading reference track: {ref_path.name} ...", args.json)
+                stream_tag = "[AUDIO STREAM 4: PREVIOUS VERSION FULL MIX]" if args.diff else "[AUDIO STREAM 4: REFERENCE TRACK FULL MIX]"
+                log(f"Uploading comparison track: {ref_path.name} ...", args.json)
                 f_ref = upload_audio_stream(client, ref_path, to_ascii_filename(ref_path, "reference"))
                 uploaded_refs.append(f_ref)
-                contents_payload.extend(["[AUDIO STREAM 4: REFERENCE TRACK FULL MIX]", f_ref])
+                contents_payload.extend([stream_tag, f_ref])
 
+            mode_cfg = MODES[selected_mode]
             prompt_parts = [
-                f"Analyze the target audio using all provided audio streams and the measured DSP telemetry below. Write the entire response in {args.lang}."
+                f"Analyze the target audio using all provided audio streams and the measured DSP telemetry below. Write the entire response in {args.lang}.",
+                f"\nREVIEW LENS / MODE: {mode_cfg['label']} ({selected_mode})\nLENS DIRECTIVE: {mode_cfg['instruction']}",
             ]
+            if args.diff and ref_path:
+                prompt_parts.append(
+                    "\nVERSION DIFF MODE ACTIVE: Compare the new target mix against Stream 4 (previous version). Explicitly break down: (1) What improved, (2) What regressed or new issues introduced, and (3) Remaining surgical fixes."
+                )
+            if custom_rules:
+                prompt_parts.append(f"\nCUSTOM USER RULES & CRITERIA:\n{custom_rules}")
             if dsp_blocks:
                 prompt_parts.append("\n\nMEASURED DSP TELEMETRY:\n" + "\n\n".join(dsp_blocks))
             if args.focus:
@@ -453,7 +687,7 @@ def analyze_single_track(
 
             contents_payload.append("\n".join(prompt_parts))
 
-            log(f"\nListening across all streams and synthesizing analysis ({selected_model})...\n", args.json)
+            log(f"\nListening across all streams [{selected_mode} lens] ({selected_model})...\n", args.json)
             response = client.models.generate_content(
                 model=selected_model,
                 contents=contents_payload,
@@ -468,8 +702,10 @@ def analyze_single_track(
                 "file": audio_path.name,
                 "path": str(audio_path),
                 "model": selected_model,
+                "mode": selected_mode,
                 "dsp_telemetry": target_dsp,
                 "reference_file": ref_path.name if ref_path else None,
+                "version_diff": args.diff,
                 "ab_delta": ab_delta,
                 "analysis": result_text,
             }
@@ -487,7 +723,7 @@ def analyze_single_track(
                 else:
                     out_name = f"analysis_{audio_path.stem}.md"
                     with open(out_name, "w", encoding="utf-8") as f:
-                        f.write(f"# Forensic Audio Analysis: {audio_path.name}\n\n")
+                        f.write(f"# Forensic Audio Analysis ({mode_cfg['label']}): {audio_path.name}\n\n")
                         if dsp_blocks:
                             f.write("## Measured DSP Telemetry\n\n```text\n" + "\n\n".join(dsp_blocks) + "\n```\n\n")
                         f.write("## AI Acoustic & Mix Breakdown\n\n" + result_text + "\n")
@@ -504,10 +740,13 @@ def analyze_single_track(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Hybrid DSP + Multimodal AI audio analyzer with isolated low-end/stereo stem listening, batch folder support, JSON agent output, and A/B reference comparison."
+        description="Hybrid DSP (LUFS/FFT/BPM/Key) + Multimodal AI audio analyzer with review lenses, isolated stems, batch folder support, and JSON output."
     )
     parser.add_argument("target", help="Path to an audio file or a directory containing audio files")
-    parser.add_argument("--ref", default="", help="Optional path to a reference track for A/B mix comparison")
+    parser.add_argument("--mode", default="", choices=["", *MODES.keys()], help="Review perspective: mix, master, beat, game, or listener")
+    parser.add_argument("--ref", default="", help="Optional path to a reference track (or previous mix version with --diff)")
+    parser.add_argument("--diff", action="store_true", help="Treat --ref as an earlier version and report v1->v2 progression & regressions")
+    parser.add_argument("--rules", default="", help="Path to a custom .md/.txt rules file to inject into the review prompt")
     parser.add_argument("--focus", default="", help="Specific focus area (e.g., kick/808 balance or vocal mix)")
     parser.add_argument("--lang", default="English", help="Output language for the analysis (default: English)")
     parser.add_argument("--model", default="", help="Gemini model name (if omitted, lists available models to choose)")
@@ -519,35 +758,36 @@ def main():
     target_path = Path(args.target)
     if not target_path.exists():
         msg = f"Error: Path '{target_path}' not found."
-        if args.json:
-            print(json.dumps({"error": msg}))
-        else:
-            print(msg)
+        print(json.dumps({"error": msg}) if args.json else msg)
         sys.exit(1)
 
     audio_files = collect_audio_files(target_path)
     if not audio_files:
         msg = f"Error: No supported audio files found in '{target_path}'."
-        if args.json:
-            print(json.dumps({"error": msg}))
-        else:
-            print(msg)
+        print(json.dumps({"error": msg}) if args.json else msg)
         sys.exit(1)
 
     ref_path = Path(args.ref) if args.ref else None
     if ref_path and not ref_path.is_file():
         msg = f"Error: Reference file '{ref_path}' not found."
-        if args.json:
-            print(json.dumps({"error": msg}))
-        else:
-            print(msg)
+        print(json.dumps({"error": msg}) if args.json else msg)
         sys.exit(1)
+
+    custom_rules = ""
+    if args.rules:
+        rules_path = Path(args.rules)
+        if not rules_path.is_file():
+            msg = f"Error: Rules file '{rules_path}' not found."
+            print(json.dumps({"error": msg}) if args.json else msg)
+            sys.exit(1)
+        custom_rules = rules_path.read_text(encoding="utf-8").strip()
 
     api_key = get_api_key(args.json)
     client = genai.Client(api_key=api_key)
 
     selected_model = args.model.strip() if args.model else choose_model(client, args.json)
-    log(f"Selected model: {selected_model}\n", args.json)
+    selected_mode = args.mode.strip() if args.mode else choose_mode(args.json)
+    log(f"Selected model: {selected_model} | Review lens: {selected_mode}\n", args.json)
 
     if len(audio_files) > 1:
         log(f"Batch mode: found {len(audio_files)} audio tracks in {target_path}\n", args.json)
@@ -561,7 +801,7 @@ def main():
     for idx, audio_file in enumerate(audio_files, start=1):
         if len(audio_files) > 1:
             log(f"\n[{idx}/{len(audio_files)}] Processing: {audio_file.name}", args.json)
-        record = analyze_single_track(client, selected_model, audio_file, ref_path, ref_dsp, args)
+        record = analyze_single_track(client, selected_model, selected_mode, custom_rules, audio_file, ref_path, ref_dsp, args)
         results.append(record)
 
     if args.json:
