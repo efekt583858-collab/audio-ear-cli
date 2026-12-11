@@ -1,5 +1,6 @@
 import argparse
 import io
+import json
 import mimetypes
 import os
 import shutil
@@ -33,7 +34,7 @@ RULES:
 4. Structure your critique clearly with MM:SS timestamps:
    - DSP & Mastering Health (Loudness/Crest Factor compression, Stereo Phase Correlation, Lossless/Brickwall cutoff status)
    - Low End (<150 Hz Forensic Breakdown: Kick vs. 808/Sub)
-   - Midrange & Vocal/Sample Separation (250 Hz – 6 kHz balance, masking, vocal forwardness)
+   - Midrange & Vocal/Sample Separation (250 Hz - 6 kHz balance, masking, vocal forwardness)
    - Highs & Stereo Field (Air band, sibilance, Side-channel width and atmosphere)
    - Timeline & Dynamic Transitions (Using the detected energy jumps + listening)
    - Actionable Mix/Production Fixes (Concrete EQ/compression/arrangement steps; if a Reference Track is provided, give an exact A/B delta prescription).
@@ -48,7 +49,15 @@ MIME_TYPES = {
     ".aac": "audio/aac",
 }
 
+SUPPORTED_EXTS = set(MIME_TYPES.keys())
 TR_MAP = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+
+
+def log(msg: str, json_mode: bool = False):
+    if json_mode:
+        print(msg, file=sys.stderr)
+    else:
+        print(msg)
 
 
 def get_mime_type(path: Path) -> str:
@@ -79,16 +88,25 @@ def has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def collect_audio_files(target: Path) -> list[Path]:
+    if target.is_file():
+        return [target]
+    if target.is_dir():
+        return sorted(
+            [p for p in target.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS],
+            key=lambda x: x.name.lower(),
+        )
+    return []
+
 def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
-    """Extracts true spectral, dynamic, stereo phase, and drop telemetry using ffmpeg + numpy."""
     if not (HAS_NUMPY and has_ffmpeg()):
         return None
 
-    pcm_wav = temp_dir / f"dsp_{audio_path.stem}.wav"
+    pcm_wav = temp_dir / f"dsp_{abs(hash(audio_path.name))}.wav"
     cmd = [
         "ffmpeg", "-y", "-v", "error",
         "-i", str(audio_path),
-        "-t", "360",  # Cap DSP scan at 6 mins to keep mobile RAM usage light
+        "-t", "360",
         "-ac", "2",
         "-ar", "44100",
         "-f", "wav",
@@ -116,14 +134,12 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
 
     duration_sec = len(mono) / sample_rate
 
-    # Loudness & Crest Factor
     rms_val = float(np.sqrt(np.mean(mono ** 2)) + 1e-12)
     peak_val = float(np.max(np.abs(mono)) + 1e-12)
     rms_db = 20.0 * np.log10(rms_val)
     peak_db = 20.0 * np.log10(peak_val)
     crest_db = peak_db - rms_db
 
-    # Stereo Width & Phase Correlation
     mid_rms = rms_val
     side_rms = float(np.sqrt(np.mean(side ** 2)) + 1e-12)
     side_to_mid_db = 20.0 * np.log10(side_rms / mid_rms)
@@ -132,12 +148,10 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
     else:
         phase_corr = 1.0
 
-    # FFT Spectral Analysis (Hann-windowed block averaging)
     fft_size = 8192
     hop = 4096
     if len(mono) >= fft_size:
         n_blocks = (len(mono) - fft_size) // hop + 1
-        # Sample up to 300 blocks evenly for fast execution
         indices = np.linspace(0, n_blocks - 1, min(n_blocks, 300), dtype=int)
         window = np.hanning(fft_size).astype(np.float32)
         win_norm = float(np.sum(window ** 2))
@@ -172,7 +186,6 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
         rel_db = 10.0 * np.log10((b_pow / total_power) + 1e-12)
         band_stats[label] = {"share_pct": round(share_pct, 1), "rel_db": round(rel_db, 1)}
 
-    # Lossless / Brickwall Shelf Check (15-16 kHz vs 19-21 kHz)
     m_15k = (freqs >= 15000) & (freqs < 16000)
     m_19k = (freqs >= 19000) & (freqs < 21000)
     p_15k = float(np.mean(avg_power[m_15k]) + 1e-18)
@@ -183,7 +196,6 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
     else:
         spectral_ceiling = f"Full extension above 19 kHz ({hf_drop_db:.1f} dB roll-off; genuine high-frequency content)"
 
-    # Dynamic Timeline & Drop / Energy Jump Detection (2-second windows)
     win_samples = sample_rate * 2
     n_win = len(mono) // win_samples
     jumps = []
@@ -195,7 +207,6 @@ def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
             win_rms.append(r)
         win_rms = np.array(win_rms)
         deltas = np.diff(win_rms)
-        # Find top 5 positive energy surges
         top_idx = np.argsort(deltas)[::-1][:5]
         for idx in sorted(top_idx):
             if deltas[idx] >= 2.0:
@@ -232,22 +243,31 @@ def format_dsp_report(title: str, stats: dict) -> str:
     return "\n".join(lines)
 
 
-def format_ab_delta(target: dict, ref: dict) -> str:
+def get_ab_delta_dict(target: dict, ref: dict) -> dict:
+    band_deltas = {}
+    for band in target["bands"]:
+        band_deltas[band] = round(target["bands"][band]["rel_db"] - ref["bands"][band]["rel_db"], 1)
+    return {
+        "loudness_rms_delta_db": round(target["rms_db"] - ref["rms_db"], 1),
+        "crest_factor_delta_db": round(target["crest_db"] - ref["crest_db"], 1),
+        "stereo_width_delta_db": round(target["side_to_mid_db"] - ref["side_to_mid_db"], 1),
+        "band_deltas_db": band_deltas,
+    }
+
+
+def format_ab_delta(delta: dict) -> str:
     lines = [
         "=== A/B REFERENCE COMPARISON (TARGET minus REFERENCE) ===",
-        f"Loudness (RMS) Delta: {target['rms_db'] - ref['rms_db']:+.1f} dB",
-        f"Dynamic Punch (Crest Factor) Delta: {target['crest_db'] - ref['crest_db']:+.1f} dB",
-        f"Stereo Width (Side/Mid) Delta: {target['side_to_mid_db'] - ref['side_to_mid_db']:+.1f} dB",
+        f"Loudness (RMS) Delta: {delta['loudness_rms_delta_db']:+.1f} dB",
+        f"Dynamic Punch (Crest Factor) Delta: {delta['crest_factor_delta_db']:+.1f} dB",
+        f"Stereo Width (Side/Mid) Delta: {delta['stereo_width_delta_db']:+.1f} dB",
         "Spectral Band Balance Delta (rel dB):",
     ]
-    for band in target["bands"]:
-        diff = target["bands"][band]["rel_db"] - ref["bands"][band]["rel_db"]
+    for band, diff in delta["band_deltas_db"].items():
         lines.append(f"  - {band}: {diff:+.1f} dB")
     return "\n".join(lines)
 
-
 def extract_forensic_stems(audio_path: Path, temp_dir: Path) -> dict[str, Path]:
-    """Creates isolated <150 Hz low-end and Stereo Side (L-R) FLAC stems via ffmpeg."""
     stems = {}
     if not has_ffmpeg():
         return stems
@@ -294,10 +314,13 @@ def upload_audio_stream(client: genai.Client, path: Path, display_name: str):
     return uploaded
 
 
-def get_api_key() -> str:
+def get_api_key(json_mode: bool = False) -> str:
     load_dotenv()
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
+        if json_mode:
+            print(json.dumps({"error": "GEMINI_API_KEY not found in environment or .env"}))
+            sys.exit(1)
         api_key = input("Enter your Gemini API Key (GEMINI_API_KEY): ").strip()
         if not api_key:
             print("Error: API key cannot be empty.")
@@ -310,7 +333,10 @@ def get_api_key() -> str:
     return api_key
 
 
-def choose_model(client: genai.Client) -> str:
+def choose_model(client: genai.Client, json_mode: bool = False) -> str:
+    if json_mode:
+        return "gemini-3.8-flash"
+
     print("Fetching available Gemini models...")
     models = []
     try:
@@ -355,92 +381,68 @@ def choose_model(client: genai.Client) -> str:
             return choice
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Hybrid DSP + Multimodal AI audio analyzer with isolated low-end/stereo stem listening and A/B reference comparison."
-    )
-    parser.add_argument("audio_file", help="Path to the target audio file (.mp3, .wav, .flac, .ogg)")
-    parser.add_argument("--ref", default="", help="Optional path to a reference track for A/B mix comparison")
-    parser.add_argument("--focus", default="", help="Specific focus area (e.g., '808 and kick balance' or 'vocal mix')")
-    parser.add_argument("--lang", default="English", help="Output language for the analysis (default: English)")
-    parser.add_argument("--model", default="", help="Gemini model name (if omitted, lists available models to choose)")
-    parser.add_argument("--no-stems", action="store_true", help="Skip <150 Hz and Stereo Side stem isolation for faster runs")
-    parser.add_argument("--save", action="store_true", help="Save the analysis + DSP report as a Markdown file")
-    args = parser.parse_args()
-
-    audio_path = Path(args.audio_file)
-    if not audio_path.exists():
-        print(f"Error: File '{audio_path}' not found.")
-        sys.exit(1)
-
-    ref_path = Path(args.ref) if args.ref else None
-    if ref_path and not ref_path.exists():
-        print(f"Error: Reference file '{ref_path}' not found.")
-        sys.exit(1)
-
-    api_key = get_api_key()
-    client = genai.Client(api_key=api_key)
-
-    selected_model = args.model.strip() if args.model else choose_model(client)
-    print(f"Selected model: {selected_model}\n")
-
+def analyze_single_track(
+    client: genai.Client,
+    selected_model: str,
+    audio_path: Path,
+    ref_path: Path | None,
+    ref_dsp: dict | None,
+    args,
+) -> dict:
     uploaded_refs = []
     try:
         with tempfile.TemporaryDirectory() as tmp:
             temp_dir = Path(tmp)
 
-            # 1. Local DSP Telemetry
-            print("Running local FFT & dynamic DSP scan...")
+            log(f"Running local FFT & dynamic DSP scan for {audio_path.name}...", args.json)
             target_dsp = analyze_dsp(audio_path, temp_dir)
-            ref_dsp = analyze_dsp(ref_path, temp_dir) if ref_path else None
 
             dsp_blocks = []
+            ab_delta = None
             if target_dsp:
                 target_report = format_dsp_report(f"TARGET TRACK DSP ({audio_path.name})", target_dsp)
-                print("\n" + target_report + "\n")
+                log("\n" + target_report + "\n", args.json)
                 dsp_blocks.append(target_report)
             else:
-                print("Note: Install 'ffmpeg' and 'numpy' for local FFT/RMS telemetry.\n")
+                log("Note: Install ffmpeg and numpy for local FFT/RMS telemetry.\n", args.json)
 
-            if ref_dsp:
+            if target_dsp and ref_dsp and ref_path:
                 ref_report = format_dsp_report(f"REFERENCE TRACK DSP ({ref_path.name})", ref_dsp)
-                ab_report = format_ab_delta(target_dsp, ref_dsp)
-                print(ab_report + "\n")
+                ab_delta = get_ab_delta_dict(target_dsp, ref_dsp)
+                ab_report = format_ab_delta(ab_delta)
+                log(ab_report + "\n", args.json)
                 dsp_blocks.extend([ref_report, ab_report])
 
-            # 2. Forensic Stem Extraction (<150 Hz & Stereo Side)
             stems = {}
             if not args.no_stems:
-                print("Extracting forensic <150 Hz low-end & Stereo Side (L-R) stems...")
+                log("Extracting forensic <150 Hz low-end & Stereo Side (L-R) stems...", args.json)
                 stems = extract_forensic_stems(audio_path, temp_dir)
 
-            # 3. Upload Audio Streams
             contents_payload = []
 
-            print(f"Uploading full target track: {audio_path.name} ...")
+            log(f"Uploading full target track: {audio_path.name} ...", args.json)
             f_main = upload_audio_stream(client, audio_path, to_ascii_filename(audio_path, "full"))
             uploaded_refs.append(f_main)
             contents_payload.extend(["[AUDIO STREAM 1: TARGET FULL MIX]", f_main])
 
             if "low_end" in stems:
-                print("Uploading isolated <150 Hz low-end stem...")
+                log("Uploading isolated <150 Hz low-end stem...", args.json)
                 f_low = upload_audio_stream(client, stems["low_end"], to_ascii_filename(stems["low_end"], "sub150hz"))
                 uploaded_refs.append(f_low)
                 contents_payload.extend(["[AUDIO STREAM 2: TARGET ISOLATED <150 Hz LOW-END (KICK/808/SUB ONLY)]", f_low])
 
             if "stereo_side" in stems:
-                print("Uploading isolated Stereo Side (L-R) stem...")
+                log("Uploading isolated Stereo Side (L-R) stem...", args.json)
                 f_side = upload_audio_stream(client, stems["stereo_side"], to_ascii_filename(stems["stereo_side"], "sideLR"))
                 uploaded_refs.append(f_side)
                 contents_payload.extend(["[AUDIO STREAM 3: TARGET ISOLATED STEREO SIDE CHANNEL (L-R)]", f_side])
 
             if ref_path:
-                print(f"Uploading reference track: {ref_path.name} ...")
+                log(f"Uploading reference track: {ref_path.name} ...", args.json)
                 f_ref = upload_audio_stream(client, ref_path, to_ascii_filename(ref_path, "reference"))
                 uploaded_refs.append(f_ref)
                 contents_payload.extend(["[AUDIO STREAM 4: REFERENCE TRACK FULL MIX]", f_ref])
 
-            # 4. Build Final Prompt
             prompt_parts = [
                 f"Analyze the target audio using all provided audio streams and the measured DSP telemetry below. Write the entire response in {args.lang}."
             ]
@@ -451,7 +453,7 @@ def main():
 
             contents_payload.append("\n".join(prompt_parts))
 
-            print(f"\nListening across all streams and synthesizing analysis ({selected_model})...\n")
+            log(f"\nListening across all streams and synthesizing analysis ({selected_model})...\n", args.json)
             response = client.models.generate_content(
                 model=selected_model,
                 contents=contents_payload,
@@ -461,25 +463,112 @@ def main():
                 ),
             )
             result_text = response.text
-            print("=" * 60)
-            print(result_text)
-            print("=" * 60)
+
+            result_record = {
+                "file": audio_path.name,
+                "path": str(audio_path),
+                "model": selected_model,
+                "dsp_telemetry": target_dsp,
+                "reference_file": ref_path.name if ref_path else None,
+                "ab_delta": ab_delta,
+                "analysis": result_text,
+            }
+
+            if not args.json:
+                print("=" * 60)
+                print(result_text)
+                print("=" * 60)
 
             if args.save:
-                out_name = f"analysis_{audio_path.stem}.md"
-                with open(out_name, "w", encoding="utf-8") as f:
-                    f.write(f"# Forensic Audio Analysis: {audio_path.name}\n\n")
-                    if dsp_blocks:
-                        f.write("## Measured DSP Telemetry\n\n```text\n" + "\n\n".join(dsp_blocks) + "\n```\n\n")
-                    f.write("## AI Acoustic & Mix Breakdown\n\n" + result_text + "\n")
-                print(f"\nAnalysis saved to: {out_name}")
+                if args.json:
+                    out_name = f"analysis_{audio_path.stem}.json"
+                    with open(out_name, "w", encoding="utf-8") as f:
+                        json.dump(result_record, f, ensure_ascii=False, indent=2)
+                else:
+                    out_name = f"analysis_{audio_path.stem}.md"
+                    with open(out_name, "w", encoding="utf-8") as f:
+                        f.write(f"# Forensic Audio Analysis: {audio_path.name}\n\n")
+                        if dsp_blocks:
+                            f.write("## Measured DSP Telemetry\n\n```text\n" + "\n\n".join(dsp_blocks) + "\n```\n\n")
+                        f.write("## AI Acoustic & Mix Breakdown\n\n" + result_text + "\n")
+                log(f"\nAnalysis saved to: {out_name}", args.json)
 
+            return result_record
     finally:
         for f_obj in uploaded_refs:
             try:
                 client.files.delete(name=f_obj.name)
             except Exception:
                 pass
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Hybrid DSP + Multimodal AI audio analyzer with isolated low-end/stereo stem listening, batch folder support, JSON agent output, and A/B reference comparison."
+    )
+    parser.add_argument("target", help="Path to an audio file or a directory containing audio files")
+    parser.add_argument("--ref", default="", help="Optional path to a reference track for A/B mix comparison")
+    parser.add_argument("--focus", default="", help="Specific focus area (e.g., kick/808 balance or vocal mix)")
+    parser.add_argument("--lang", default="English", help="Output language for the analysis (default: English)")
+    parser.add_argument("--model", default="", help="Gemini model name (if omitted, lists available models to choose)")
+    parser.add_argument("--no-stems", action="store_true", help="Skip <150 Hz and Stereo Side stem isolation for faster runs")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON to stdout (ideal for AI agents and scripts)")
+    parser.add_argument("--save", action="store_true", help="Save each analysis report as Markdown (or JSON with --json)")
+    args = parser.parse_args()
+
+    target_path = Path(args.target)
+    if not target_path.exists():
+        msg = f"Error: Path '{target_path}' not found."
+        if args.json:
+            print(json.dumps({"error": msg}))
+        else:
+            print(msg)
+        sys.exit(1)
+
+    audio_files = collect_audio_files(target_path)
+    if not audio_files:
+        msg = f"Error: No supported audio files found in '{target_path}'."
+        if args.json:
+            print(json.dumps({"error": msg}))
+        else:
+            print(msg)
+        sys.exit(1)
+
+    ref_path = Path(args.ref) if args.ref else None
+    if ref_path and not ref_path.is_file():
+        msg = f"Error: Reference file '{ref_path}' not found."
+        if args.json:
+            print(json.dumps({"error": msg}))
+        else:
+            print(msg)
+        sys.exit(1)
+
+    api_key = get_api_key(args.json)
+    client = genai.Client(api_key=api_key)
+
+    selected_model = args.model.strip() if args.model else choose_model(client, args.json)
+    log(f"Selected model: {selected_model}\n", args.json)
+
+    if len(audio_files) > 1:
+        log(f"Batch mode: found {len(audio_files)} audio tracks in {target_path}\n", args.json)
+
+    ref_dsp = None
+    if ref_path:
+        with tempfile.TemporaryDirectory() as ref_tmp:
+            ref_dsp = analyze_dsp(ref_path, Path(ref_tmp))
+
+    results = []
+    for idx, audio_file in enumerate(audio_files, start=1):
+        if len(audio_files) > 1:
+            log(f"\n[{idx}/{len(audio_files)}] Processing: {audio_file.name}", args.json)
+        record = analyze_single_track(client, selected_model, audio_file, ref_path, ref_dsp, args)
+        results.append(record)
+
+    if args.json:
+        if target_path.is_dir():
+            print(json.dumps({"directory": str(target_path), "count": len(results), "results": results}, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(results[0], ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
