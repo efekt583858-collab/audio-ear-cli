@@ -1,3 +1,77 @@
+from contextlib import contextmanager
+from pathlib import Path
+import subprocess
+import tempfile
+
+from contextlib import contextmanager
+from pathlib import Path
+import subprocess
+import tempfile
+
+LOSSY_CONVERT_EXTS = {".flac", ".wav"}
+
+
+@contextmanager
+def mp3_for_upload(src_path: Path | None, bitrate: str = "128k"):
+    if src_path is None:
+        yield None
+        return
+
+    src = Path(src_path)
+    if src.suffix.lower() not in LOSSY_CONVERT_EXTS:
+        yield src
+        return
+
+    with tempfile.TemporaryDirectory(prefix="audio_ear_mp3_") as tmp_dir:
+        tmp_mp3 = Path(tmp_dir) / f"{src.stem}.mp3"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(src),
+                "-vn",
+                "-ac",
+                "2",
+                "-b:a",
+                bitrate,
+                str(tmp_mp3),
+            ],
+            check=True,
+        )
+        yield tmp_mp3
+
+
+CONVERT_EXTS = {".flac", ".wav"}
+
+
+@contextmanager
+def prepare_api_audio(audio_path: str | Path, bitrate: str = "128k"):
+    src = Path(audio_path)
+    if src.suffix.lower() not in CONVERT_EXTS:
+        yield src
+        return
+
+    with tempfile.TemporaryDirectory(prefix="audio_ear_") as tmp_dir:
+        tmp_mp3 = Path(tmp_dir) / f"{src.stem}.mp3"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vn",
+            "-ac",
+            "2",
+            "-b:a",
+            bitrate,
+            str(tmp_mp3),
+        ]
+        subprocess.run(cmd, check=True)
+        yield tmp_mp3
 import argparse
 import io
 import json
@@ -645,29 +719,32 @@ def analyze_single_track(
 
             contents_payload = []
 
-            log(f"Uploading full target track: {audio_path.name} ...", args.json)
-            f_main = upload_audio_stream(client, audio_path, to_ascii_filename(audio_path, "full"))
-            uploaded_refs.append(f_main)
-            contents_payload.extend(["[AUDIO STREAM 1: TARGET FULL MIX]", f_main])
+            with mp3_for_upload(audio_path, bitrate="128k") as up_main_path, mp3_for_upload(
+                ref_path if ref_path else None, bitrate="128k"
+            ) as up_ref_path:
+                log(f"Uploading full target track: {audio_path.name} ...", args.json)
+                f_main = upload_audio_stream(client, up_main_path, to_ascii_filename(audio_path, "full"))
+                uploaded_refs.append(f_main)
+                contents_payload.extend(["[AUDIO STREAM 1: TARGET FULL MIX]", f_main])
 
-            if "low_end" in stems:
-                log("Uploading isolated <150 Hz low-end stem...", args.json)
-                f_low = upload_audio_stream(client, stems["low_end"], to_ascii_filename(stems["low_end"], "sub150hz"))
-                uploaded_refs.append(f_low)
-                contents_payload.extend(["[AUDIO STREAM 2: TARGET ISOLATED <150 Hz LOW-END (KICK/808/SUB ONLY)]", f_low])
+                if "low_end" in stems:
+                    log("Uploading isolated <150 Hz low-end stem...", args.json)
+                    f_low = upload_audio_stream(client, stems["low_end"], to_ascii_filename(stems["low_end"], "sub150hz"))
+                    uploaded_refs.append(f_low)
+                    contents_payload.extend(["[AUDIO STREAM 2: TARGET ISOLATED <150 Hz LOW-END (KICK/808/SUB ONLY)]", f_low])
 
-            if "stereo_side" in stems:
-                log("Uploading isolated Stereo Side (L-R) stem...", args.json)
-                f_side = upload_audio_stream(client, stems["stereo_side"], to_ascii_filename(stems["stereo_side"], "sideLR"))
-                uploaded_refs.append(f_side)
-                contents_payload.extend(["[AUDIO STREAM 3: TARGET ISOLATED STEREO SIDE CHANNEL (L-R)]", f_side])
+                if "stereo_side" in stems:
+                    log("Uploading isolated Stereo Side (L-R) stem...", args.json)
+                    f_side = upload_audio_stream(client, stems["stereo_side"], to_ascii_filename(stems["stereo_side"], "sideLR"))
+                    uploaded_refs.append(f_side)
+                    contents_payload.extend(["[AUDIO STREAM 3: TARGET ISOLATED STEREO SIDE CHANNEL (L-R)]", f_side])
 
-            if ref_path:
-                stream_tag = "[AUDIO STREAM 4: PREVIOUS VERSION FULL MIX]" if args.diff else "[AUDIO STREAM 4: REFERENCE TRACK FULL MIX]"
-                log(f"Uploading comparison track: {ref_path.name} ...", args.json)
-                f_ref = upload_audio_stream(client, ref_path, to_ascii_filename(ref_path, "reference"))
-                uploaded_refs.append(f_ref)
-                contents_payload.extend([stream_tag, f_ref])
+                if ref_path and up_ref_path:
+                    stream_tag = "[AUDIO STREAM 4: PREVIOUS VERSION FULL MIX]" if args.diff else "[AUDIO STREAM 4: REFERENCE TRACK FULL MIX]"
+                    log(f"Uploading comparison track: {ref_path.name} ...", args.json)
+                    f_ref = upload_audio_stream(client, up_ref_path, to_ascii_filename(ref_path, "reference"))
+                    uploaded_refs.append(f_ref)
+                    contents_payload.extend([stream_tag, f_ref])
 
             mode_cfg = MODES[selected_mode]
             prompt_parts = [
