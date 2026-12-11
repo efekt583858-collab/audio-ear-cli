@@ -225,33 +225,98 @@ def measure_ebur128(audio_path: Path) -> dict | None:
 
 
 def estimate_bpm_and_key(mono: "np.ndarray", sample_rate: int, freqs: "np.ndarray", avg_power: "np.ndarray") -> tuple[float | None, str | None]:
-    """Estimates tempo (BPM) via onset autocorrelation and musical key via Krumhansl-Schmuckler chroma profiles."""
+    """Estimates tempo (BPM) via multi-band spectral flux + phase-locked beat-grid comb filter, and musical key via chroma profiles."""
     bpm = None
-    hop = 512
+    hop = 256
+    n_fft = 1024
     if len(mono) > sample_rate * 6:
-        n_frames = len(mono) // hop
-        trimmed = mono[:n_frames * hop].reshape(n_frames, hop)
-        env = np.sqrt(np.mean(trimmed ** 2, axis=1))
-        onset = np.maximum(0.0, np.diff(env))
-        onset = onset - np.mean(onset)
-        if np.std(onset) > 1e-8:
-            n_fft = 1 << (len(onset) * 2 - 1).bit_length()
-            spec = np.fft.rfft(onset, n=n_fft)
-            acf = np.fft.irfft(np.abs(spec) ** 2)[:len(onset)]
+        n_frames = (len(mono) - n_fft) // hop + 1
+        if n_frames > 32:
+            idx = np.arange(n_fft)[None, :] + (np.arange(n_frames)[:, None] * hop)
+            win = np.hanning(n_fft).astype(np.float32)
+            frames = mono[idx] * win[None, :]
+            mag = np.log1p(10.0 * np.abs(np.fft.rfft(frames, axis=1)))
+            flux = np.maximum(0.0, np.diff(mag, axis=0))
+
+            stft_freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
+            low_mask = (stft_freqs >= 30.0) & (stft_freqs <= 160.0)
+            mid_mask = (stft_freqs >= 250.0) & (stft_freqs <= 1800.0)
+            high_mask = (stft_freqs >= 2500.0) & (stft_freqs <= 11000.0)
+
+            f_low = np.mean(flux[:, low_mask], axis=1) if np.any(low_mask) else np.mean(flux, axis=1)
+            f_mid = np.mean(flux[:, mid_mask], axis=1) if np.any(mid_mask) else f_low
+            f_high = np.mean(flux[:, high_mask], axis=1) if np.any(high_mask) else f_low
+
+            f_low = (f_low - np.mean(f_low)) / (np.std(f_low) + 1e-8)
+            f_mid = (f_mid - np.mean(f_mid)) / (np.std(f_mid) + 1e-8)
+            f_high = (f_high - np.mean(f_high)) / (np.std(f_high) + 1e-8)
+            onset = np.maximum(0.0, 0.45 * f_low + 0.30 * f_mid + 0.25 * f_high)
+
+            kernel = np.ones(16, dtype=np.float32) / 16.0
+            local_mean = np.convolve(onset, kernel, mode="same")
+            onset = np.maximum(0.0, onset - local_mean)
+
             env_rate = sample_rate / hop
-            lag_min = max(1, int(round(env_rate * 60.0 / 180.0)))
-            lag_max = min(len(acf) - 1, int(round(env_rate * 60.0 / 70.0)))
-            if lag_max > lag_min:
-                best_lag = lag_min + int(np.argmax(acf[lag_min:lag_max + 1]))
-                raw_bpm = 60.0 * env_rate / best_lag
-                while raw_bpm < 78.0:
-                    raw_bpm *= 2.0
-                while raw_bpm > 168.0:
-                    raw_bpm /= 2.0
-                bpm = round(float(raw_bpm), 1)
+
+            # Focus on high-energy active sections (e.g. drops/verses) for clean transient grid
+            win_len = int(round(12.0 * env_rate))
+            win_step = int(round(6.0 * env_rate))
+            active_segments = []
+            seg_energies = []
+            for start in range(0, max(1, len(onset) - win_len + 1), win_step):
+                seg = onset[start:start + win_len]
+                if len(seg) >= int(6.0 * env_rate):
+                    active_segments.append(seg)
+                    seg_energies.append(float(np.mean(seg ** 2)))
+
+            if active_segments:
+                med_en = float(np.median(seg_energies))
+                # Step 1: Coarse candidate search via autocorrelation in 72..180 BPM
+                cand_bpm_grid = np.linspace(72.0, 180.0, 1081)  # 0.1 BPM resolution
+                scores = np.zeros_like(cand_bpm_grid)
+
+                for seg, en in zip(active_segments, seg_energies):
+                    if en < med_en * 0.4:
+                        continue
+                    # Evaluate phase-locked beat grid energy (1x beats + 0.5x half-beat subdivisions)
+                    n_s = len(seg)
+                    t_frames = np.arange(n_s, dtype=np.float64)
+                    seg_scores = np.zeros_like(cand_bpm_grid)
+                    for i, b in enumerate(cand_bpm_grid):
+                        period = (60.0 / b) * env_rate
+                        # Test 16 phase offsets within one beat period and take max phase alignment
+                        phases = np.linspace(0.0, period, 16, endpoint=False)
+                        # Cosine pulse train at beat (1x) and eighth-note (2x) grid
+                        # cos(2*pi*(t - phi)/period) peaks at every beat; squared/rectified sharpens transients
+                        arg1 = (2.0 * np.pi / period) * (t_frames[:, None] - phases[None, :])
+                        pulse = np.maximum(0.0, np.cos(arg1)) ** 4 + 0.35 * (np.maximum(0.0, np.cos(2.0 * arg1)) ** 4)
+                        seg_scores[i] = float(np.max(seg @ pulse)) / n_s
+                    scores += seg_scores * en
+
+                if np.max(scores) > 0:
+                    # Resolve half-time / double-time ambiguity: compare B vs 2*B
+                    best_idx = int(np.argmax(scores))
+                    best_b = float(cand_bpm_grid[best_idx])
+
+                    # If best_b < 105, check if 2*best_b is within [115, 175] and has strong grid support
+                    if best_b < 105.0 and (best_b * 2.0) <= 178.0:
+                        dbl_idx = int(np.argmin(np.abs(cand_bpm_grid - (best_b * 2.0))))
+                        if scores[dbl_idx] >= scores[best_idx] * 0.88:
+                            best_idx = dbl_idx
+                            best_b = float(cand_bpm_grid[best_idx])
+
+                    # Fine local parabolic refinement around best_idx
+                    if 0 < best_idx < len(scores) - 1:
+                        y0, y1, y2 = scores[best_idx - 1], scores[best_idx], scores[best_idx + 1]
+                        denom = y0 - 2.0 * y1 + y2
+                        if abs(denom) > 1e-12:
+                            delta = 0.5 * (y0 - y2) / denom
+                            best_b += float(np.clip(delta, -0.5, 0.5)) * 0.1
+
+                    bpm = round(best_b, 1)
 
     key_str = None
-    valid = (freqs >= 55.0) & (freqs <= 4000.0)
+    valid = (freqs >= 55.0) & (freqs <= 2500.0)
     if np.any(valid):
         v_freqs = freqs[valid]
         v_pow = avg_power[valid]
@@ -280,9 +345,8 @@ def estimate_bpm_and_key(mono: "np.ndarray", sample_rate: int, freqs: "np.ndarra
 
     return bpm, key_str
 
-
 def analyze_sections(mono: "np.ndarray", sample_rate: int, jump_secs: list[float], track_rms_db: float) -> list[str]:
-    """Computes RMS loudness and <250 Hz low-end share across structural sections."""
+    """Computes full-section RMS loudness and <250 Hz low-end share across structural sections."""
     total_sec = len(mono) / sample_rate
     if total_sec < 12.0:
         return []
@@ -296,22 +360,37 @@ def analyze_sections(mono: "np.ndarray", sample_rate: int, jump_secs: list[float
     cuts.append(total_sec)
 
     sections = []
+    fft_size = 8192
+    hop = 4096
+    win = np.hanning(fft_size).astype(np.float32)
+    f_bins = np.fft.rfftfreq(fft_size, d=1.0 / sample_rate)
+    low_mask = (f_bins >= 20.0) & (f_bins < 250.0)
+
     for i in range(len(cuts) - 1):
         s_start, s_end = cuts[i], cuts[i + 1]
         seg = mono[int(s_start * sample_rate):int(s_end * sample_rate)]
         if len(seg) < sample_rate:
             continue
         sec_rms = 20.0 * np.log10(float(np.sqrt(np.mean(seg ** 2)) + 1e-12))
-        n_fft = min(16384, 1 << (len(seg) - 1).bit_length())
-        spec = np.fft.rfft(seg[:n_fft] * np.hanning(n_fft))
-        pwr = np.abs(spec) ** 2
-        f_bins = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
-        low_pct = (float(np.sum(pwr[(f_bins >= 20) & (f_bins < 250)])) / float(np.sum(pwr) + 1e-18)) * 100.0
+
+        if len(seg) >= fft_size:
+            n_blk = (len(seg) - fft_size) // hop + 1
+            step_blk = max(1, n_blk // 60)
+            acc_pwr = np.zeros(fft_size // 2 + 1, dtype=np.float64)
+            for b in range(0, n_blk, step_blk):
+                chunk = seg[b * hop:b * hop + fft_size] * win
+                acc_pwr += np.abs(np.fft.rfft(chunk)) ** 2
+            low_pct = (float(np.sum(acc_pwr[low_mask])) / float(np.sum(acc_pwr) + 1e-18)) * 100.0
+        else:
+            spec = np.fft.rfft(seg * np.hanning(len(seg)))
+            pwr = np.abs(spec) ** 2
+            fb = np.fft.rfftfreq(len(seg), d=1.0 / sample_rate)
+            low_pct = (float(np.sum(pwr[(fb >= 20.0) & (fb < 250.0)])) / float(np.sum(pwr) + 1e-18)) * 100.0
+
         diff = sec_rms - track_rms_db
         tag = "High/Drop" if diff >= 1.2 else ("Low/Breakdown" if diff <= -3.5 else "Mid/Groove")
         sections.append(f"{fmt_time(s_start)}-{fmt_time(s_end)} [{tag}]: RMS {sec_rms:.1f} dBFS | <250Hz {low_pct:.0f}%")
     return sections
-
 
 def analyze_dsp(audio_path: Path, temp_dir: Path) -> dict | None:
     if not (HAS_NUMPY and has_ffmpeg()):
